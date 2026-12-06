@@ -69,6 +69,12 @@ class Router:
         self.api_routes: List[Route] = []
         self._route_cache: Dict[str, Route] = {}
         self._demo_mode = False
+        # Special routes for error pages
+        self.not_found_route: Optional[Route] = None
+        self.error_route: Optional[Route] = None
+        self.loading_route: Optional[Route] = None
+        self.unauthorized_route: Optional[Route] = None
+        self.forbidden_route: Optional[Route] = None
         
     def enable_demo_mode(self):
         """Enable demo mode when no project exists"""
@@ -86,9 +92,20 @@ class Router:
         for file_path in self.pages_dir.rglob("*.py"):
             if file_path.name.startswith("_"):
                 continue
-                
+
+            # Skip non-page directories: server actions, private dirs
+            relative_parts = file_path.relative_to(self.pages_dir).parts
+            if any(part == "actions" or part.startswith("_") for part in relative_parts[:-1]):
+                continue
+
             # Skip layout files - they're handled separately
             if file_path.name == "layout.py":
+                continue
+            
+            # Check for special files (error pages, etc.)
+            special_route = self._check_special_file(file_path)
+            if special_route:
+                self._register_special_route(special_route, file_path)
                 continue
                 
             route = self._create_route_from_file(file_path)
@@ -102,9 +119,20 @@ class Router:
         for file_path in self.pages_dir.rglob("*.psx"):
             if file_path.name.startswith("_"):
                 continue
-                
+
+            # Skip non-page directories: server actions, private dirs
+            relative_parts = file_path.relative_to(self.pages_dir).parts
+            if any(part == "actions" or part.startswith("_") for part in relative_parts[:-1]):
+                continue
+
             # Skip layout files - they're handled separately
             if file_path.name == "layout.psx":
+                continue
+            
+            # Check for special files (error pages, etc.)
+            special_route = self._check_special_file(file_path)
+            if special_route:
+                self._register_special_route(special_route, file_path)
                 continue
                 
             route = self._create_route_from_file(file_path)
@@ -116,6 +144,44 @@ class Router:
                     
         self._sort_routes()
         
+    def _check_special_file(self, file_path: Path) -> Optional[str]:
+        """Check if file is a special route file (notfound, error, etc.)"""
+        filename = file_path.stem.lower()
+        
+        special_files = {
+            "notfound": "not_found",
+            "404": "not_found",
+            "error": "error",
+            "500": "error",
+            "loading": "loading",
+            "unauthorized": "unauthorized",
+            "401": "unauthorized",
+            "forbidden": "forbidden",
+            "403": "forbidden",
+        }
+        
+        return special_files.get(filename)
+    
+    def _register_special_route(self, special_type: str, file_path: Path) -> None:
+        """Register a special route (error pages, etc.)"""
+        route = self._create_route_from_file(file_path)
+        if not route:
+            return
+            
+        # Set the route path to the special type
+        route.path = f"/{special_type}"
+        
+        if special_type == "not_found":
+            self.not_found_route = route
+        elif special_type == "error":
+            self.error_route = route
+        elif special_type == "loading":
+            self.loading_route = route
+        elif special_type == "unauthorized":
+            self.unauthorized_route = route
+        elif special_type == "forbidden":
+            self.forbidden_route = route
+    
     def _create_route_from_file(self, file_path: Path) -> Optional[Route]:
         """Create a Route object from a Python file"""
         relative_path = file_path.relative_to(self.pages_dir)

@@ -29,6 +29,15 @@ def extract_handler_functions(component_func: Callable) -> Dict[str, str]:
     except (OSError, TypeError):
         return handlers
     
+    # Strip string literals to avoid matching def statements inside code snippets.
+    # Only TRIPLE-quoted strings are blanked (the code-snippet variables such as
+    # chatbot_code/forms_code contain ``def ...`` at column 0).  Single- and
+    # double-quoted literals are preserved: handler bodies legitimately pass
+    # string arguments (``set_active_tab("forms")``) and blanking them produced
+    # ``set_active_tab("")`` — every tab click set the state to an empty string.
+    source = re.sub(r"'''(?:[^'\\]|\\.|'(?!''))*'''", "''''''", source, flags=re.DOTALL)
+    source = re.sub(r'"""(?:[^"\\]|\\.|"(?!""))*"""', '""""""', source, flags=re.DOTALL)
+    
     # Only parse the component body before the return statement
     lines = source.split('\n')
     component_lines = []
@@ -56,32 +65,39 @@ def extract_handler_functions(component_func: Callable) -> Dict[str, str]:
     while i < len(lines):
         line = lines[i]
         # Match any component-level def (handle_*, on_*, CamelCase, snake_case, etc.)
-        match = re.match(r'^(\s+)def\s+(\w+)\s*\([^)]*\)\s*:', line)
+        # Also capture inline body on same line: def foo(): body
+        match = re.match(r'^(\s+)def\s+(\w+)\s*\([^)]*\)\s*:(.*)', line)
         if match:
             indent = len(match.group(1))
             func_name = match.group(2)
+            inline_body = match.group(3).strip()
             # Skip the component function itself, nested defs, and useEffect callbacks
             if func_name == component_name or indent == 0 or func_name in effect_func_names:
                 i += 1
                 continue
             func_lines = []
-            i += 1
-            # Collect lines until next def at same or lesser indentation
-            while i < len(lines):
-                next_line = lines[i]
-                if not next_line.strip():
-                    func_lines.append('')
-                    i += 1
-                    continue
-                next_indent = len(next_line) - len(next_line.lstrip(' '))
-                if next_indent <= indent:
-                    break
-                # Remove the extra indentation for the function body
-                if next_indent >= indent + 4:
-                    func_lines.append(next_line[indent + 4:])
-                else:
-                    func_lines.append(next_line.lstrip(' '))
+            if inline_body:
+                # One-liner: body is on the same line
+                func_lines.append(inline_body)
                 i += 1
+            else:
+                i += 1
+                # Collect lines until next def at same or lesser indentation
+                while i < len(lines):
+                    next_line = lines[i]
+                    if not next_line.strip():
+                        func_lines.append('')
+                        i += 1
+                        continue
+                    next_indent = len(next_line) - len(next_line.lstrip(' '))
+                    if next_indent <= indent:
+                        break
+                    # Remove the extra indentation for the function body
+                    if next_indent >= indent + 4:
+                        func_lines.append(next_line[indent + 4:])
+                    else:
+                        func_lines.append(next_line.lstrip(' '))
+                    i += 1
             
             body = '\n'.join(func_lines).rstrip()
             if body:
@@ -506,6 +522,7 @@ def generate_handler_registration_script(
                 actionComponent.state.e = bridgedEvent;
                 actionComponent.state.event = bridgedEvent;
             }}
+            window.__nextpyActiveComponentId = '{component_id}';
             {safe_js_body}
         }} catch (error) {{
             if (error && error.type === 'RETURN') return;
@@ -715,6 +732,20 @@ def convert_handler_attributes_in_html(html: str, handlers: Dict[str, str], stat
     
     html = re.sub(html_pattern, replace_html_event_handler, html)
     
+    # Pattern 1a-entity: onSubmit=&quot;handler&quot; — branch payloads stored in
+    # data-if-true/data-if-false are html.escape()d, so their quotes arrive as
+    # &quot; and the literal-quote patterns above cannot match them.
+    entity_pattern = r'\bon([A-Za-z][a-zA-Z0-9]*)\s*=\s*&quot;([^&]+?)&quot;'
+    
+    def replace_entity_event_handler(match):
+        event_name = match.group(1).lower()
+        handler_name = match.group(2)
+        if handler_name in handlers:
+            return f'data-handler-{event_name}=&quot;{handler_name}&quot;'
+        return match.group(0)
+    
+    html = re.sub(entity_pattern, replace_entity_event_handler, html)
+    
     # Pattern 1c: create_onclick="python_call_..." or onclick="python_call_..." in rendered HTML
     # ALWAYS convert these to data-handler format regardless of handlers dict
     python_call_pattern = r'(?:create_on|on)([A-Za-z][a-zA-Z0-9]*)\s*=\s*"([^"]*python_call_lambda_[^"]*)"'
@@ -762,14 +793,26 @@ def convert_handler_attributes_in_html(html: str, handlers: Dict[str, str], stat
         # Generate stable handler name using SHA256 to match _render_element_node ([:12])
         handler_name = "create_lambda_" + hashlib.sha256(clean_lambda_code.encode()).hexdigest()[:12]
         
-        # Convert lambda to JavaScript if not already in handlers
+        # Convert lambda to structured actions first (client-safe), falling
+        # back to python_code_to_js only when compilation fails.
         if handler_name not in handlers:
             try:
-                js_code = python_code_to_js(lambda_code, state_keys)
-                handlers[handler_name] = js_code
-            except Exception as e:
-                # If conversion fails, keep original
-                return match.group(0)
+                from ..compiler.actions import compile_handler_to_actions
+                actions = compile_handler_to_actions(clean_lambda_code, handler_name)
+                if actions and not any(
+                    isinstance(a, dict) and (a.get('metadata') or {}).get('error')
+                    for a in actions
+                ):
+                    handlers[handler_name] = actions
+                else:
+                    handlers[handler_name] = python_code_to_js(lambda_code, state_keys)
+            except Exception:
+                try:
+                    js_code = python_code_to_js(lambda_code, state_keys)
+                    handlers[handler_name] = js_code
+                except Exception:
+                    # If conversion fails, keep original
+                    return match.group(0)
         
         # Return ONLY data-handler attribute - NO onclick
         # Use &quot; so the replacement is safe inside data-if-true attribute values
@@ -809,14 +852,26 @@ def convert_handler_attributes_in_html(html: str, handlers: Dict[str, str], stat
         # Generate stable handler name using SHA256 to match _render_element_node ([:12])
         handler_name = "lambda_" + hashlib.sha256(clean_lambda_code.encode()).hexdigest()[:12]
         
-        # Convert lambda to JavaScript if not already in handlers
+        # Convert lambda to structured actions first (client-safe), falling
+        # back to python_code_to_js only when compilation fails.
         if handler_name not in handlers:
             try:
-                js_code = python_code_to_js(lambda_code, state_keys)
-                handlers[handler_name] = js_code
-            except Exception as e:
-                # If conversion fails, keep original
-                return match.group(0)
+                from ..compiler.actions import compile_handler_to_actions
+                actions = compile_handler_to_actions(clean_lambda_code, handler_name)
+                if actions and not any(
+                    isinstance(a, dict) and (a.get('metadata') or {}).get('error')
+                    for a in actions
+                ):
+                    handlers[handler_name] = actions
+                else:
+                    handlers[handler_name] = python_code_to_js(lambda_code, state_keys)
+            except Exception:
+                try:
+                    js_code = python_code_to_js(lambda_code, state_keys)
+                    handlers[handler_name] = js_code
+                except Exception:
+                    # If conversion fails, keep original
+                    return match.group(0)
         
         # Return ONLY data-handler attribute - NO onclick
         # Use &quot; so the replacement is safe inside data-if-true attribute values
@@ -838,14 +893,26 @@ def convert_handler_attributes_in_html(html: str, handlers: Dict[str, str], stat
         # Generate stable handler name using SHA256 to match _render_element_node ([:12])
         handler_name = "create_lambda_" + hashlib.sha256(clean_lambda_code.encode()).hexdigest()[:12]
         
-        # Convert lambda to JavaScript if not already in handlers
+        # Convert lambda to structured actions first (client-safe), falling
+        # back to python_code_to_js only when compilation fails.
         if handler_name not in handlers:
             try:
-                js_code = python_code_to_js(lambda_code, state_keys)
-                handlers[handler_name] = js_code
-            except Exception as e:
-                # If conversion fails, keep original
-                return match.group(0)
+                from ..compiler.actions import compile_handler_to_actions
+                actions = compile_handler_to_actions(clean_lambda_code, handler_name)
+                if actions and not any(
+                    isinstance(a, dict) and (a.get('metadata') or {}).get('error')
+                    for a in actions
+                ):
+                    handlers[handler_name] = actions
+                else:
+                    handlers[handler_name] = python_code_to_js(lambda_code, state_keys)
+            except Exception:
+                try:
+                    js_code = python_code_to_js(lambda_code, state_keys)
+                    handlers[handler_name] = js_code
+                except Exception:
+                    # If conversion fails, keep original
+                    return match.group(0)
         
         # Return ONLY data-handler attribute - NO onclick
         # Use &quot; so the replacement is safe inside data-if-true attribute values
@@ -1069,12 +1136,18 @@ def _extract_state_and_derived(func: Callable) -> Tuple[List[str], Dict[str, str
         if isinstance(stmt, ast.Assign):
             value = stmt.value
             targets = stmt.targets
-            # [state, setter] = useState(...)
+            # [state, setter] = useState(...) or [copy, copied] = use_clipboard(...)
             if len(targets) == 1 and isinstance(targets[0], (ast.Tuple, ast.List)):
-                if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == 'useState':
-                    elts = targets[0].elts
-                    if elts and isinstance(elts[0], ast.Name):
-                        state_keys.append(elts[0].id)
+                if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+                    if value.func.id == 'useState':
+                        elts = targets[0].elts
+                        if elts and isinstance(elts[0], ast.Name):
+                            state_keys.append(elts[0].id)
+                    elif value.func.id == 'use_clipboard':
+                        # Second element is the `copied` boolean state
+                        elts = targets[0].elts
+                        if len(elts) > 1 and isinstance(elts[1], ast.Name):
+                            state_keys.append(elts[1].id)
                 continue
             if len(targets) != 1 or not isinstance(targets[0], ast.Name):
                 continue
@@ -1095,6 +1168,16 @@ def _extract_state_and_derived(func: Callable) -> Tuple[List[str], Dict[str, str
             # - comprehensions/generator expressions — Python-only syntax
             # - calls to locally-defined functions — not available in JS scope
             if not expr:
+                continue
+            # Plain string constants are always safe to register as derived
+            # values.  The content-based skip checks below inspect the string
+            # *contents* (a code snippet containing ``{...:...}`` or
+            # ``for x in ...``) and would wrongly exclude them — e.g. the
+            # ``chatbot_code``/``forms_code`` snippet variables in
+            # pages/index.py, which ``current_code`` then cannot resolve
+            # client-side.
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                derived[name] = json.dumps(value.value)
                 continue
             if 'props' in expr and ('props.' in expr or 'props[' in expr or 'props.get' in expr):
                 continue
@@ -1126,6 +1209,19 @@ def _extract_state_and_derived(func: Callable) -> Tuple[List[str], Dict[str, str
                 for fname in local_funcs
             )
             if has_local_call:
+                continue
+            # Keep Python syntax (including ``X if cond else Y`` ternaries):
+            # the SSR evaluator is Python, so JS ``? :`` output would fail
+            # server-side evaluation and the variable would never reach the
+            # render context.  The client runtime converts Python ternaries
+            # itself via _convertTernary (right-associative, nesting-safe).
+
+            # Skip other Python-specific syntax that can't be evaluated as JS:
+            # - Dict literals: {"key": value} (JS object syntax differs)
+            # - Python method calls: .get(), .append(), .items(), etc.
+            if re.search(r'\{[^}]*:[^}]*\}', expr):
+                continue
+            if re.search(r'\.(get|append|items|keys|values|update|pop|setdefault|copy)\s*\(', expr):
                 continue
             derived[name] = expr
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1172,6 +1268,41 @@ def _extract_state_setter_map(func: Callable) -> Dict[str, str]:
     return setter_map
 
 
+def _extract_clipboard_map(func: Callable) -> Dict[str, str]:
+    """Return ``{copy_fn_name: copied_state_name}`` for every
+    ``[copy_fn, copied] = use_clipboard(...)`` destructuring in the
+    component body, so compiled ``copy(text)`` calls rewrite to the
+    ``__use_clipboard_copy__`` runtime builtin.
+    """
+    tree = _component_ast(func)
+    if tree is None:
+        return {}
+    node = None
+    for candidate in ast.walk(tree):
+        if isinstance(candidate, (ast.FunctionDef, ast.AsyncFunctionDef)) and candidate.name == getattr(func, '__name__', ''):
+            node = candidate
+            break
+    if node is None:
+        return {}
+    clipboard_map: Dict[str, str] = {}
+    for stmt in node.body:
+        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+            continue
+        target = stmt.targets[0]
+        value = stmt.value
+        if not (
+            isinstance(target, (ast.Tuple, ast.List))
+            and len(target.elts) == 2
+            and all(isinstance(e, ast.Name) for e in target.elts)
+            and isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+            and value.func.id == 'use_clipboard'
+        ):
+            continue
+        clipboard_map[target.elts[0].id] = target.elts[1].id
+    return clipboard_map
+
+
 def _extract_client_effects(func: Callable) -> List[Dict[str, Any]]:
     """Compile useEffect callbacks into structured client actions."""
     tree = _component_ast(func)
@@ -1195,6 +1326,7 @@ def _extract_client_effects(func: Callable) -> List[Dict[str, Any]]:
     # so effect callbacks resolve snake_case setters (set_active_section)
     # to the real state key instead of the "_active_section" fallback.
     state_setter_map = _extract_state_setter_map(func)
+    clipboard_map = _extract_clipboard_map(func)
 
     from ..compiler.actions import compile_handler_to_actions
     effects: List[Dict[str, Any]] = []
@@ -1232,7 +1364,7 @@ def _extract_client_effects(func: Callable) -> List[Dict[str, Any]]:
                 except Exception:
                     deps = [ast.unparse(elt) for elt in deps_node.elts]
         try:
-            actions = compile_handler_to_actions(code, name, state_setter_map)
+            actions = compile_handler_to_actions(code, name, state_setter_map, clipboard_map)
         except Exception:
             actions = []
         if actions and not any(
@@ -1263,7 +1395,17 @@ def interactive_component(func: Callable = None, *, hydrate: str = 'eager') -> C
     def wrapper(*args, **kwargs):
         # Extract props if provided
         props = args[0] if args and isinstance(args[0], dict) else kwargs
-        
+
+        # Scope resolution: snapshot this module's literal-safe constants so
+        # compiled handlers can inline them (state names excluded so reactive
+        # state always wins over a same-named module constant).
+        try:
+            from ..compiler.actions import set_compile_constants
+            _state_names = set(_extract_state_setter_map(func).values())
+            set_compile_constants(func, exclude=_state_names | {'e', 'event', 'props'})
+        except Exception:
+            pass
+
         # Extract named handler functions from the component
         # Since the function might be wrapped by JSX transformer, extract from file content
         handlers = {}
@@ -1425,6 +1567,7 @@ def interactive_component(func: Callable = None, *, hydrate: str = 'eager') -> C
             state_keys = list(initial_state.keys())
         client_effects = _extract_client_effects(func)
         _setter_map = _extract_state_setter_map(func)
+        _clipboard_map = _extract_clipboard_map(func)
         
         # Get the HTML output with interactive handler context
         if hasattr(base_component_result, 'to_html'):
@@ -1498,7 +1641,7 @@ def interactive_component(func: Callable = None, *, hydrate: str = 'eager') -> C
                 from ..compiler.actions import compile_handler_to_actions
                 for handler_name, lambda_source in lambda_handlers.items():
                     try:
-                        actions = compile_handler_to_actions(lambda_source, handler_name, _setter_map)
+                        actions = compile_handler_to_actions(lambda_source, handler_name, _setter_map, _clipboard_map)
                         if actions and not any(
                             isinstance(a, dict) and (a.get('metadata') or {}).get('error')
                             for a in actions
@@ -1536,7 +1679,7 @@ def interactive_component(func: Callable = None, *, hydrate: str = 'eager') -> C
                 if not _code.startswith(('lambda ', 'lambda:', 'def ')) and '\n' not in _code:
                     _candidate = f"lambda e: {_code}"
                 try:
-                    _actions = compile_handler_to_actions(_candidate, _handler_name, _setter_map)
+                    _actions = compile_handler_to_actions(_candidate, _handler_name, _setter_map, _clipboard_map)
                     if _actions and not any(
                         isinstance(a, dict) and (a.get('metadata') or {}).get('error')
                         for a in _actions

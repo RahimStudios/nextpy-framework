@@ -3,14 +3,8 @@ NextPy Application Entry Point
 This is the main file that runs the NextPy server
 """
 
-import sys
-from pathlib import Path
 import subprocess
-
-
-
-# Add framework to path
-sys.path.insert(0, str(Path(__file__).parent / ".nextpy_framework"))
+from pathlib import Path
 
 
 
@@ -63,13 +57,18 @@ try:
             print("Create a package.json with Tailwind CSS dependencies to enable Tailwind.")
 
 except Exception as e:
-    print(f"Warning: Tailwind CSS compilation failed: {e}")
+    print(f"Warning: Tailwind CSS compilation failed: {format_error(e)}")
     print("The application will continue without Tailwind CSS.")
 
 
 import nextpy as nx
 from nextpy.admin import AdminSite
 from nextpy.db import User, Post, Todo, Job, Application
+from nextpy.utils.errors import format_error, set_debug_mode, set_show_tracebacks
+
+# Enable debug mode for better error messages during development
+set_debug_mode(True)
+set_show_tracebacks(True)
 
 # Import all server actions (triggers registration)
 try:
@@ -104,13 +103,13 @@ db_url = settings["database_url"]
 try:
     init_db(db_url)
 except Exception as e:
-    print(f"⚠️  Database initialization failed: {e}")
+    print(f"⚠️  Database initialization failed: {format_error(e)}")
     print("🔄 Using fallback database configuration...")
     # Try with a simple SQLite database
     try:
         init_db("sqlite:///./nextpy_fallback.db")
     except Exception as fallback_error:
-        print(f"❌ Fallback database also failed: {fallback_error}")
+        print(f"❌ Fallback database also failed: {format_error(fallback_error)}")
         print("⚠️  Continuing without database - some features may not work")
 
 admin_site = AdminSite()

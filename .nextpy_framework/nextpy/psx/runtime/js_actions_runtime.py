@@ -407,12 +407,44 @@ class NextPyActionRuntime {
             }
         } else if (this.functions.has(funcName)) {
             const func = this.functions.get(funcName);
+            // Builtins flagged __needsComponentId receive the component id
+            // first so they can read/write that component's state (e.g. the
+            // use_clipboard hook's `copied` flag).
+            if (func.__needsComponentId) {
+                return func(componentId, ...evaluatedArgs, evaluatedKwargs || {});
+            }
             return func(...evaluatedArgs, evaluatedKwargs || {});
         } else if (typeof window[funcName] === 'function') {
             return window[funcName](...evaluatedArgs);
         } else {
-            throw new Error(`Unknown function: ${funcName}`);
+            // The compiler's builtin map emits dotted JS globals
+            // (Array.from, Math.min, console.log, JSON.stringify, ...).
+            // Resolve them against the global object before giving up.
+            const globalFn = this._resolveGlobalFunction(funcName);
+            if (globalFn) {
+                return globalFn(...evaluatedArgs);
+            }
+            const componentFns = component && component.functions ? [...component.functions.keys()] : [];
+            throw new Error(
+                `Unknown function: ${funcName}. ` +
+                `Searched component functions [${componentFns.join(', ')}] and runtime builtins. ` +
+                `If '${funcName}' was recently added to the NextPy runtime or a hook, ` +
+                `restart the dev server — the JS runtime is embedded in the page HTML at render time ` +
+                `and a running server keeps the old copy in memory.`
+            );
         }
+    }
+
+    _resolveGlobalFunction(name) {
+        if (typeof name !== 'string' || !name.includes('.')) return null;
+        const parts = name.split('.');
+        const root = (typeof window !== 'undefined' ? window : globalThis)[parts[0]];
+        let obj = root;
+        for (let i = 1; i < parts.length; i++) {
+            if (obj === null || obj === undefined) return null;
+            obj = obj[parts[i]];
+        }
+        return typeof obj === 'function' ? obj : null;
     }
 
     _executeCallMethod(data, componentId) {
@@ -467,7 +499,7 @@ class NextPyActionRuntime {
             if (method === 'items') return Object.entries(obj);
         }
 
-        if (obj && typeof obj[method] === 'function') {
+        if (obj !== undefined && obj !== null && typeof obj[method] === 'function') {
             return obj[method](...evaluatedArgs);
         } else {
             throw new Error(`Method '${method}' not found on object '${object}' (type: ${typeof obj})`);
@@ -1028,7 +1060,26 @@ class NextPyActionRuntime {
             const isOwner = element.dataset.componentId === componentId;
             const isLayout = !element.dataset.componentId && component;
             if (!isOwner && !isLayout) return;
-            if (!this._elementDependsOn(element, element.dataset.ifCondition, allChanged)) {
+            // Depend on the condition AND the branch payloads: content like
+            // {for msg in messages: ...} must re-render when those state keys
+            // change, not only when the condition's own identifiers change.
+            const depExpr = (element.dataset.ifCondition || '') + '\n' +
+                (element.dataset.ifTrue || '') + '\n' + (element.dataset.ifFalse || '');
+            // Keys two-way-bound (data-bind) INSIDE THIS branch are updated
+            // directly by the binding — exclude them from THIS branch's swap
+            // trigger only. Scoping per-element (not globally) means a key
+            // bound in one component still triggers swaps in another
+            // component whose branch renders it as a plain expression.
+            const boundKeys = new Set();
+            element.querySelectorAll('[data-bind]').forEach(el => {
+                const b = el.dataset.bind || '';
+                b.split(',').forEach(part => {
+                    const key = part.split(':')[1];
+                    if (key) boundKeys.add(key.trim());
+                });
+            });
+            const elementChanged = new Set([...allChanged].filter(k => !boundKeys.has(k)));
+            if (!this._elementDependsOn(element, depExpr, elementChanged)) {
                 return;
             }
             const condition = element.dataset.ifCondition;
@@ -1511,10 +1562,60 @@ class NextPyActionRuntime {
             if (element.innerHTML === newHtml) return;
 
             const applySwap = () => {
+                // Preserve focus/selection when the active element is an
+                // input/textarea inside the branch — branch content now
+                // re-renders on every keystroke (value={input_value}), and
+                // recreating the node would drop the caret.
+                const active = document.activeElement;
+                let focusInfo = null;
+                if (active && element.contains(active) &&
+                    (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) {
+                    focusInfo = {
+                        tag: active.tagName,
+                        type: active.type || 'text',
+                        placeholder: active.placeholder || '',
+                        name: active.name || '',
+                        selectionStart: active.selectionStart,
+                        selectionEnd: active.selectionEnd,
+                    };
+                }
+                // Capture scroll positions of scrollable descendants (matched by
+                // index after the swap, since the DOM structure is identical).
+                const allDesc = element.querySelectorAll('*');
+                const scrollInfo = [];
+                allDesc.forEach((n, idx) => {
+                    if (n.scrollHeight > n.clientHeight + 1 && n.scrollTop > 0) {
+                        scrollInfo.push({ idx, scrollTop: n.scrollTop });
+                    }
+                });
                 element.innerHTML = newHtml;
                 this._applyStateBindings(element, componentId);
                 this._applyAttributeBindings(element, componentId);
                 this._initMotionElements(element);
+                // Restore scroll positions of scrollable descendants (e.g. the
+                // chat message list) so swaps don't jump to the top.
+                if (scrollInfo.length) {
+                    const scrollers = element.querySelectorAll('*');
+                    scrollInfo.forEach(info => {
+                        const node = scrollers[info.idx];
+                        if (node && node.scrollTop !== undefined) {
+                            node.scrollTop = info.scrollTop;
+                        }
+                    });
+                }
+                if (focusInfo) {
+                    const candidates = element.querySelectorAll('input, textarea');
+                    let target = null;
+                    for (const c of candidates) {
+                        if (c.tagName === focusInfo.tag &&
+                            (c.placeholder || '') === focusInfo.placeholder &&
+                            (c.name || '') === focusInfo.name) { target = c; break; }
+                    }
+                    if (target) {
+                        target.focus();
+                        try { target.setSelectionRange(focusInfo.selectionStart, focusInfo.selectionEnd); } catch (e) {}
+                    }
+                }
             };
 
             // AnimatePresence: play exit animations on motion descendants
@@ -1547,7 +1648,10 @@ class NextPyActionRuntime {
         }
         const template = document.createElement('template');
         template.innerHTML = String(html == null ? '' : html);
-        const blocked = 'script,iframe,object,embed,link,meta,base,svg,math';
+        // NOTE: svg is intentionally NOT blocked — icon SVGs are legitimate UI.
+        // Scripts inside svg are still removed (script is blocked) and on*
+        // handlers / dangerous URLs are stripped by the walker below.
+        const blocked = 'script,iframe,object,embed,link,meta,base,math';
         template.content.querySelectorAll(blocked).forEach(node => node.remove());
         const walker = document.createTreeWalker(template.content, NodeFilter.SHOW_ELEMENT, null);
         const nodes = [];
@@ -1747,16 +1851,8 @@ class NextPyActionRuntime {
         
         let jsExpr = expr;
         
-        // 1. Convert Python operators to JS
-        jsExpr = jsExpr
-            .replace(/\bTrue\b/g, 'true')
-            .replace(/\bFalse\b/g, 'false')
-            .replace(/\bNone\b/g, 'null')
-            .replace(/\band\b/g, '&&')
-            .replace(/\bor\b/g, '||')
-            .replace(/\bnot\s+/g, '!');
-        
-        // 2. Handle f-strings: f"prefix {expr} suffix" → `prefix ${eval(expr)} suffix`
+        // 1. Handle f-strings FIRST: f"prefix {expr} suffix" → `prefix ${eval(expr)} suffix`
+        // (must run before literal protection so the f"..." quotes are still visible)
         jsExpr = jsExpr.replace(/f(["'])((?:\\.|(?!\1).)*?)\1/g, (_, quote, inner) => {
             let tmpl = inner
                 .replace(/\{\{/g, '__LBRACE__')
@@ -1773,7 +1869,27 @@ class NextPyActionRuntime {
             return '`' + tmpl + '`';
         });
         
-        // 3. Handle inline if/else: "A" if cond else "B" → cond ? "A" : "B"
+        // 2. Protect string literals BEFORE any operator/method conversion:
+        // steps below rewrite ``None``→``null``, ``.strip()``→``.trim()``,
+        // ``.get()``→brackets, etc. — none of that may touch the *contents*
+        // of a string (e.g. a code-snippet derived variable containing
+        // ``props = props or {}`` or ``None`` must stay byte-identical).
+        const earlyLiterals = [];
+        jsExpr = jsExpr.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, (match) => {
+            earlyLiterals.push(match);
+            return `__PSX_STR_${earlyLiterals.length - 1}__`;
+        });
+        
+        // 3. Convert Python operators to JS
+        jsExpr = jsExpr
+            .replace(/\bTrue\b/g, 'true')
+            .replace(/\bFalse\b/g, 'false')
+            .replace(/\bNone\b/g, 'null')
+            .replace(/\band\b/g, '&&')
+            .replace(/\bor\b/g, '||')
+            .replace(/\bnot\s+/g, '!');
+        
+        // 4. Handle inline if/else: "A" if cond else "B" → cond ? "A" : "B"
         // Support both: expr if cond else expr  AND nested ternaries
         jsExpr = this._convertTernary(jsExpr, state);
         
@@ -1880,6 +1996,10 @@ class NextPyActionRuntime {
         // 9. Handle == and != (already JS compatible)
         
         // 10. Replace variable names with values from state.
+        // Restore the literals protected before the conversion steps so the
+        // protection below can re-extract them (and state replacement never
+        // touches their contents either).
+        jsExpr = jsExpr.replace(/__PSX_STR_(\d+)__/g, (_, idx) => earlyLiterals[parseInt(idx)]);
         // Protect string literals first so identifiers inside quotes
         // (e.g. "password" in a ternary) are not replaced.
         const stringLiterals = [];
@@ -1889,6 +2009,15 @@ class NextPyActionRuntime {
         });
         
         const replacedKeys = new Set();
+        // Inlined state values must be protected from subsequent key
+        // replacements: a value that is itself a string (e.g. a code-snippet
+        // derived variable) can contain other state variable names
+        // (``messages``, ``input_value``…) and would get corrupted.
+        const insertedValues = [];
+        const pushValue = (val) => {
+            insertedValues.push(typeof val === 'string' ? JSON.stringify(val) : (val === null ? 'null' : JSON.stringify(val)));
+            return `__PSX_VAL_${insertedValues.length - 1}__`;
+        };
         // Sort keys by length (longest first) to avoid partial replacements
         const sortedKeys = Object.keys(state).sort((a, b) => b.length - a.length);
         
@@ -1898,7 +2027,7 @@ class NextPyActionRuntime {
             
             // Exact match
             if (jsExpr === key) {
-                jsExpr = typeof val === 'string' ? JSON.stringify(val) : (val === null ? 'null' : JSON.stringify(val));
+                jsExpr = pushValue(val);
                 replacedKeys.add(key);
                 continue;
             }
@@ -1906,8 +2035,7 @@ class NextPyActionRuntime {
             // Word boundary match — skip if inside a placeholder or part of a longer identifier
             const regex = new RegExp(`(?<![\\w$.])${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w$])`, 'g');
             if (regex.test(jsExpr)) {
-                const valStr = typeof val === 'string' ? JSON.stringify(val) : (val === null ? 'null' : JSON.stringify(val));
-                jsExpr = jsExpr.replace(regex, valStr);
+                jsExpr = jsExpr.replace(regex, pushValue(val));
                 replacedKeys.add(key);
             }
         }
@@ -1930,8 +2058,9 @@ class NextPyActionRuntime {
         const uniqueUnknownIds = [...new Set(unknownIds)];
         const varDecls = uniqueUnknownIds.map(id => `let ${id} = null;`).join(' ');
         
-        // Restore string literals
+        // Restore string literals and inlined state values
         jsExpr = jsExpr.replace(/__PSX_STR_(\d+)__/g, (_, idx) => stringLiterals[parseInt(idx)]);
+        jsExpr = jsExpr.replace(/__PSX_VAL_(\d+)__/g, (_, idx) => insertedValues[parseInt(idx)]);
         
         // 11. Evaluate
         try {
@@ -2019,7 +2148,52 @@ class NextPyActionRuntime {
             if (expr.startsWith(' if ', i)) { ifs.push(i); i += 3; }
             else if (expr.startsWith(' else ', i)) { elses.push(i); i += 5; }
         }
-        if (!ifs.length) return expr;
+        if (!ifs.length) {
+            // No top-level ternary — the ternary may be nested inside
+            // parens/brackets (e.g. ``"a" + ("b" if c else "d")``).  Recurse
+            // into each group and convert ternaries found there.
+            let out = '';
+            let k = 0;
+            while (k < expr.length) {
+                const ch = expr[k];
+                if (ch === '"' || ch === "'" || ch === '`') {
+                    let j = k + 1;
+                    while (j < expr.length) {
+                        if (expr[j] === '\\') { j += 2; continue; }
+                        if (expr[j] === ch) { j++; break; }
+                        j++;
+                    }
+                    out += expr.substring(k, j);
+                    k = j;
+                    continue;
+                }
+                if (ch === '(' || ch === '[' || ch === '{') {
+                    const close = ch === '(' ? ')' : ch === '[' ? ']' : '}';
+                    let d = 1, j = k + 1, inStr = null;
+                    while (j < expr.length && d > 0) {
+                        const c = expr[j];
+                        if (inStr) {
+                            if (c === '\\') { j += 2; continue; }
+                            if (c === inStr) inStr = null;
+                        } else if (c === '"' || c === "'" || c === '`') inStr = c;
+                        else if (c === ch) d++;
+                        else if (c === close) d--;
+                        j++;
+                    }
+                    const inner = expr.substring(k + 1, j - 1);
+                    if (inner.includes(' if ') && inner.includes(' else ')) {
+                        out += ch + this._convertTernary(inner, state) + close;
+                    } else {
+                        out += expr.substring(k, j);
+                    }
+                    k = j;
+                    continue;
+                }
+                out += ch;
+                k++;
+            }
+            return out;
+        }
 
         const ifIdx = ifs[0];
         const elseIdx = elses.find(e => e > ifIdx);
@@ -2103,12 +2277,46 @@ class NextPyActionRuntime {
                 if (braceDepth === 0) {
                     const expr = result.substring(i + 1, j - 1).trim();
                     
+                    // {for var in iterable: ...body... } — expand per item.
+                    // Branch payloads (data-if-true/false) keep PSX source, so
+                    // loops inside conditional branches must be rendered here.
+                    const forMatch = expr.match(/^for\s+([A-Za-z_]\w*)\s+in\s+([\s\S]+?):\s*([\s\S]*)$/);
+                    if (forMatch) {
+                        const [, loopVar, iterExpr, body] = forMatch;
+                        try {
+                            const iterable = this._evaluatePSXExpr(iterExpr.trim(), state);
+                            const items = Array.isArray(iterable) ? iterable : (iterable ? [iterable] : []);
+                            const rendered = [];
+                            for (const item of items) {
+                                const itemState = { ...state, [loopVar]: item };
+                                rendered.push(this._evaluatePSXContent(body, itemState));
+                            }
+                            parts.push(rendered.join(''));
+                        } catch (e) {
+                            parts.push('');
+                        }
+                        i = j;
+                        continue;
+                    }
+                    
                     // Skip if this looks like it's not a PSX expression
                     // (e.g., CSS { } blocks, JSON, etc.)
                     if (expr && !expr.includes('{') && !expr.includes('}')) {
                         const val = this._evaluatePSXExpr(expr, state);
                         if (val !== null && val !== undefined) {
-                            parts.push(String(val));
+                            // Simple state references stay reactive: emit a
+                            // data-bind span so the hydration engine keeps
+                            // updating the swapped branch content on state
+                            // changes (same DX as {count} outside if-blocks).
+                            if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(expr) && expr in state) {
+                                const escaped = String(val)
+                                    .replace(/&/g, '&amp;')
+                                    .replace(/</g, '&lt;')
+                                    .replace(/>/g, '&gt;');
+                                parts.push(`<span data-bind="textContent:${expr}">${escaped}</span>`);
+                            } else {
+                                parts.push(String(val));
+                            }
                         } else {
                             parts.push('');
                         }
@@ -2147,6 +2355,30 @@ class NextPyActionRuntime {
      * E.g., <a href={f"/jobs/{job['id']}"}> → <a href="/jobs/123">
      */
     _evaluateTagAttributes(tagStr, state) {
+        // Unquoted PSX attr exprs first: class={expr} / class={{expr}}.
+        // Branch payloads keep PSX source, so swapped content arrives with
+        // these unquoted forms (the quoted-only regex below cannot match).
+        tagStr = tagStr.replace(/(\w[\w-]*)=(\{\{[^}]*\}\}|\{[^}]+\})/g, (match, attrName, raw) => {
+            if (/^(data-psx-|data-bind|data-if-|data-handler-|data-component-id|data-state-)/.test(attrName)) {
+                return match;
+            }
+            let inner = raw;
+            const last = inner.length - 1;
+            const isOpen = (s, i) => s.charCodeAt(i) === 123;   // '{'
+            const isClose = (s, i) => s.charCodeAt(i) === 125;  // '}'
+            const isDouble = inner.length > 3 && isOpen(inner, 0) && isOpen(inner, 1) &&
+                isClose(inner, last) && isClose(inner, last - 1);
+            if (isDouble) inner = inner.slice(2, -2);
+            else if (isOpen(inner, 0) && isClose(inner, last)) inner = inner.slice(1, -1);
+            try {
+                const val = this._evaluatePSXExpr(inner.trim(), state);
+                const escaped = String(val === null || val === undefined ? '' : val)
+                    .replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                return attrName + '="' + escaped + '"';
+            } catch (e) {
+                return match;
+            }
+        });
         // Find attribute values that contain {expr}
         return tagStr.replace(/(\w[\w-]*)=["']([^"']*?\{[^}]+[^"']*?)["']/g, (match, attrName, attrValue) => {
             // Internal runtime attributes (data-psx-motion JSON, data-bind
@@ -2338,6 +2570,168 @@ class NextPyActionRuntime {
         // Console functions
         this.functions.set('console_log', console.log);
         this.functions.set('alert', (msg) => alert(msg));
+
+        // Clipboard functions
+        const writeClipboardText = (text) => {
+            try {
+                let pending;
+                if (navigator.clipboard && window.isSecureContext) {
+                    pending = navigator.clipboard.writeText(text);
+                } else {
+                    // Fallback for non-HTTPS local dev
+                    const el = document.createElement('textarea');
+                    el.value = text;
+                    el.style.position = 'fixed';
+                    el.style.opacity = '0';
+                    document.body.appendChild(el);
+                    el.select();
+                    document.execCommand('copy');
+                    document.body.removeChild(el);
+                    pending = Promise.resolve();
+                }
+                return Promise.resolve(pending).catch((error) => {
+                    console.error('[NextPy] Clipboard write failed:', error);
+                });
+            } catch (error) {
+                console.error('[NextPy] Clipboard write failed:', error);
+                return Promise.resolve();
+            }
+        };
+
+        this.functions.set('copy_to_clipboard', (text) => {
+            writeClipboardText(text);
+            return true;
+        });
+
+        // use_clipboard hook support: compiled `copy(text)` calls inside
+        // handlers are rewritten to this builtin. It receives the component
+        // id first (via __needsComponentId) plus kwargs.state_key naming the
+        // hook's `copied` state variable, then flips it true, writes the
+        // clipboard, and schedules the reset.
+        const useClipboardCopy = (componentId, text, kwargs = {}) => {
+            const stateKey = kwargs.state_key || 'copied';
+            const resetMs = kwargs.reset_ms || 2000;
+            const component = componentId ? this.components.get(componentId) : null;
+
+            if (!component) {
+                console.warn('[NextPy] __use_clipboard_copy__: component not found:', componentId);
+                writeClipboardText(text);
+                return true;
+            }
+
+            const setCopied = (value) => {
+                const current = this.components.get(componentId);
+                if (!current) return;
+                const oldValue = current.state[stateKey];
+                current.state[stateKey] = value;
+                current.listeners.forEach((listener) => {
+                    if (listener.stateKey === stateKey) listener.callback(value);
+                });
+                this._triggerComponentUpdate(componentId, stateKey, value, oldValue);
+            };
+
+            setCopied(true);
+            writeClipboardText(text).finally(() => {
+                setTimeout(() => setCopied(false), resetMs);
+            });
+            return true;
+        };
+        useClipboardCopy.__needsComponentId = true;
+        this.functions.set('__use_clipboard_copy__', useClipboardCopy);
+
+        // ------------------------------------------------------------------
+        // Compiler builtin mappings (nextpy/psx/compiler/actions.py
+        // python_builtins). The compiler emits these __x__ names for Python
+        // builtins; they must exist here or handlers crash with
+        // "Unknown function".
+        // ------------------------------------------------------------------
+        const toArray = (iter) => {
+            if (iter === null || iter === undefined) return [];
+            if (Array.isArray(iter)) return iter;
+            if (typeof iter === 'string') return Array.from(iter);
+            if (iter instanceof Set) return Array.from(iter);
+            if (typeof iter[Symbol.iterator] === 'function') return Array.from(iter);
+            return [];
+        };
+
+        this.functions.set('__len__', (obj) => {
+            if (Array.isArray(obj)) return obj.length;
+            if (typeof obj === 'string') return obj.length;
+            if (obj instanceof Set) return obj.size;
+            if (typeof obj === 'object' && obj !== null) return Object.keys(obj).length;
+            return 0;
+        });
+        this.functions.set('__dict__', (obj) => ({ ...(obj || {}) }));
+        this.functions.set('__set__', (iter) => new Set(toArray(iter)));
+        this.functions.set('__tuple__', (iter) => toArray(iter));
+
+        // Python range(stop) / range(start, stop) / range(start, stop, step).
+        // The runtime appends a kwargs object as the last arg — ignore
+        // non-number arguments.
+        this.functions.set('__range__', (...args) => {
+            const nums = args.filter((a) => typeof a === 'number');
+            let start = 0, stop = 0, step = 1;
+            if (nums.length === 1) {
+                stop = nums[0];
+            } else if (nums.length >= 2) {
+                start = nums[0]; stop = nums[1];
+                if (nums.length >= 3) step = nums[2];
+            } else {
+                return [];
+            }
+            const out = [];
+            if (step > 0) { for (let i = start; i < stop; i += step) out.push(i); }
+            else if (step < 0) { for (let i = start; i > stop; i += step) out.push(i); }
+            return out;
+        });
+
+        this.functions.set('__enumerate__', (iterable, start = 0) => {
+            const s = typeof start === 'number' ? start : 0;
+            return toArray(iterable).map((v, i) => [s + i, v]);
+        });
+
+        this.functions.set('__zip__', (...args) => {
+            const iters = args
+                .filter((a) => Array.isArray(a) || typeof a === 'string' || a instanceof Set)
+                .map(toArray);
+            if (!iters.length) return [];
+            const min = Math.min(...iters.map((a) => a.length));
+            const out = [];
+            for (let i = 0; i < min; i++) out.push(iters.map((a) => a[i]));
+            return out;
+        });
+
+        this.functions.set('__sum__', (arr, start = 0) =>
+            toArray(arr).reduce((a, b) => a + b, typeof start === 'number' ? start : 0));
+
+        this.functions.set('__sorted__', (arr, kwargs = {}) => {
+            const reverse = !!(kwargs && kwargs.reverse === true);
+            return toArray(arr).slice().sort((x, y) => {
+                if (x < y) return reverse ? 1 : -1;
+                if (x > y) return reverse ? -1 : 1;
+                return 0;
+            });
+        });
+
+        this.functions.set('__reversed__', (arr) => toArray(arr).slice().reverse());
+        this.functions.set('__any__', (arr) => toArray(arr).some(Boolean));
+        this.functions.set('__all__', (arr) => toArray(arr).every(Boolean));
+
+        this.functions.set('__map__', (...args) => {
+            const fn = args.find((a) => typeof a === 'function');
+            const iterable = args.find((a) => a !== fn &&
+                (Array.isArray(a) || typeof a === 'string' || a instanceof Set));
+            if (typeof fn !== 'function') return [];
+            return toArray(iterable).map((v, i) => fn(v, i));
+        });
+
+        this.functions.set('__filter__', (...args) => {
+            const fn = args.find((a) => typeof a === 'function');
+            const iterable = args.find((a) => a !== fn &&
+                (Array.isArray(a) || typeof a === 'string' || a instanceof Set));
+            if (typeof fn !== 'function') return [];
+            return toArray(iterable).filter((v, i) => fn(v, i));
+        });
     }
 
     _executeDefineFunction(data, componentId) {
@@ -2512,6 +2906,194 @@ window.nextpy.useRef = function(initial) {
     return { current: initial };
 };
 
+// Cached CSRF token fetch — form posts with a session cookie must echo it
+// back (see security.verify_csrf). Returns a Promise<string>.
+window.nextpy._csrfToken = function() {
+    if (!window.nextpy._csrfPromise) {
+        window.nextpy._csrfPromise = fetch('/__nextpy/csrf', { credentials: 'same-origin' })
+            .then(function(r) { return r.json(); })
+            .then(function(d) { return (d && d.token) || ''; })
+            .catch(function() { return ''; });
+    }
+    return window.nextpy._csrfPromise;
+};
+
+// window.nextpy.uploadFile(file, url, stateKey, fieldName, extraFields)
+//   POSTs `file` as multipart/form-data to `url` (field name defaults to
+//   'file'). Progress and completion are broadcast as window CustomEvents:
+//     'nextpy:upload-progress' → detail { loaded, total, file }
+//     'nextpy:upload-done'     → detail { ok, status, data, file }
+//   When `stateKey` is given, the calling component's state key is set to
+//   the response's `url`/`path` (or the raw JSON) so PSX bindings update.
+window.nextpy.uploadFile = function(file, url, stateKey, fieldName, extraFields) {
+    if (!file) return null;
+    fieldName = fieldName || 'file';
+    var componentId = window.__nextpyActiveComponentId || null;
+    var runtime = window.NextPyActionRuntime;
+
+    function setState(key, value) {
+        if (!componentId || !key || !runtime || !runtime.components) return;
+        var comp = runtime.components.get(componentId);
+        if (!comp || !comp.state) return;
+        comp.state[key] = value;
+        if (runtime._triggerComponentUpdate) {
+            runtime._triggerComponentUpdate(componentId, key, value);
+        } else if (runtime._executeSetState) {
+            runtime._executeSetState(componentId, key, value);
+        }
+    }
+
+    if (stateKey) setState(stateKey, 'Uploading ' + (file.name || 'file') + '…');
+
+    var xhr = new XMLHttpRequest();
+    var form = new FormData();
+    form.append(fieldName, file, file.name || 'file');
+    if (extraFields) {
+        for (var k in extraFields) {
+            if (extraFields.hasOwnProperty(k)) form.append(k, extraFields[k]);
+        }
+    }
+    xhr.open('POST', url);
+    xhr.upload.onprogress = function(e) {
+        if (e.lengthComputable) {
+            window.dispatchEvent(new CustomEvent('nextpy:upload-progress', {
+                detail: { loaded: e.loaded, total: e.total, file: file.name }
+            }));
+        }
+    };
+    xhr.onload = function() {
+        var data = null;
+        try { data = JSON.parse(xhr.responseText); } catch (err) { data = { raw: xhr.responseText }; }
+        var ok = xhr.status >= 200 && xhr.status < 300;
+        var value = (data && (data.url || data.path)) ? (data.url || data.path) : JSON.stringify(data);
+        if (ok && stateKey) setState(stateKey, value);
+        else if (!ok && stateKey) setState(stateKey, 'Upload failed (' + xhr.status + ')');
+        window.dispatchEvent(new CustomEvent('nextpy:upload-done', {
+            detail: { ok: ok, status: xhr.status, data: data, file: file.name }
+        }));
+    };
+    xhr.onerror = function() {
+        if (stateKey) setState(stateKey, 'Upload failed');
+        window.dispatchEvent(new CustomEvent('nextpy:upload-done', {
+            detail: { ok: false, status: 0, data: null, file: file.name }
+        }));
+    };
+    window.nextpy._csrfToken().then(function(token) {
+        if (token) xhr.setRequestHeader('X-CSRF-Token', token);
+        xhr.send(form);
+    });
+    return xhr;
+};
+
+// window.nextpy.callAction(action, file, stateKey, params, fieldName)
+//   Calls a registered @server_action by name. When `file` is a File it is
+//   sent as multipart field `fieldName` (default 'file') so the action's
+//   matching parameter receives an UploadFile. `params` is a plain JS
+//   object serialized into the `params` form field. When `stateKey` is
+//   given, the calling component's state is updated with the action
+//   result's url/path (or raw JSON) — same convention as uploadFile.
+//   Returns a Promise resolving to the {success, data, ...} envelope.
+window.nextpy.callAction = function(action, file, stateKey, params, fieldName) {
+    var componentId = window.__nextpyActiveComponentId || null;
+    var runtime = window.NextPyActionRuntime;
+
+    function setState(key, value) {
+        if (!componentId || !key || !runtime || !runtime.components) return;
+        var comp = runtime.components.get(componentId);
+        if (!comp || !comp.state) return;
+        comp.state[key] = value;
+        if (runtime._triggerComponentUpdate) {
+            runtime._triggerComponentUpdate(componentId, key, value);
+        } else if (runtime._executeSetState) {
+            runtime._executeSetState(componentId, key, value);
+        }
+    }
+
+    if (stateKey) setState(stateKey, 'Working…');
+
+    var form = new FormData();
+    form.append('action', action);
+    form.append('params', JSON.stringify(params || {}));
+    if (file) form.append(fieldName || 'file', file, file.name || 'file');
+
+    return window.nextpy._csrfToken().then(function(token) {
+        var headers = token ? { 'X-CSRF-Token': token } : undefined;
+        return fetch('/__nextpy/actions/execute', { method: 'POST', body: form, headers: headers });
+    })
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+            var payload = (data && data.data !== undefined) ? data.data : data;
+            var ok = !(data && data.success === false);
+            var value = (payload && (payload.url || payload.path))
+                ? (payload.url || payload.path)
+                : JSON.stringify(payload);
+            if (stateKey) setState(stateKey, ok ? value : 'Action failed');
+            return data;
+        })
+        .catch(function(err) {
+            if (stateKey) setState(stateKey, 'Action failed');
+            throw err;
+        });
+};
+
+// window.nextpy.stream(url, stateKey, onChunk)
+//   Consumes a Server-Sent Events endpoint (see nextpy.core.streaming.sse_response).
+//   Each `data:` frame is appended to the component's `stateKey` (string concat)
+//   and passed to `onChunk(text, event)` when provided. Returns a Promise that
+//   resolves when the stream ends ([DONE] or connection close).
+window.nextpy.stream = function(url, stateKey, onChunk) {
+    var componentId = window.__nextpyActiveComponentId || null;
+    var runtime = window.NextPyActionRuntime;
+
+    function setState(key, value) {
+        if (!componentId || !key || !runtime || !runtime.components) return;
+        var comp = runtime.components.get(componentId);
+        if (!comp || !comp.state) return;
+        comp.state[key] = value;
+        if (runtime._triggerComponentUpdate) {
+            runtime._triggerComponentUpdate(componentId, key, value);
+        } else if (runtime._executeSetState) {
+            runtime._executeSetState(componentId, key, value);
+        }
+    }
+
+    if (stateKey) setState(stateKey, '');
+
+    return fetch(url, { headers: { 'Accept': 'text/event-stream' } })
+        .then(function(r) {
+            if (!r.ok) throw new Error('stream failed: ' + r.status);
+            var reader = r.body.getReader();
+            var decoder = new TextDecoder();
+            var buffer = '';
+            var acc = '';
+
+            function pump() {
+                return reader.read().then(function(result) {
+                    if (result.done) return;
+                    buffer += decoder.decode(result.value, { stream: true });
+                    var idx;
+                    while ((idx = buffer.indexOf('\n\n')) !== -1) {
+                        var frame = buffer.slice(0, idx);
+                        buffer = buffer.slice(idx + 2);
+                        var dataLines = [];
+                        var event = 'message';
+                        frame.split('\n').forEach(function(line) {
+                            if (line.indexOf('data:') === 0) dataLines.push(line.slice(5).trim());
+                            else if (line.indexOf('event:') === 0) event = line.slice(6).trim();
+                        });
+                        var text = dataLines.join('\n');
+                        if (text === '[DONE]') return;
+                        acc += text;
+                        if (stateKey) setState(stateKey, acc);
+                        if (onChunk) onChunk(text, event);
+                    }
+                    return pump();
+                });
+            }
+            return pump();
+        });
+};
+
 // SPA-style navigation function — called by lambda handlers after actions
 window.navigateTo = function(url) {
     if (window.__nextpyNavigate) {
@@ -2564,3 +3146,40 @@ if (typeof document !== 'undefined') {
 console.log('[NextPy] Action Runtime loaded');
 })();
 """
+
+import os
+import time
+import warnings
+
+# Timestamp of when this module was first imported.  The JS runtime above is
+# embedded verbatim into every rendered page, so edits to this file are NOT
+# picked up by a running server — Python caches the module.  Comparing the
+# file's mtime against this timestamp lets us warn loudly instead of letting
+# users hit cryptic "Unknown function" errors in the browser.
+_MODULE_LOADED_AT = time.time()
+_STALE_WARNING_EMITTED = False
+
+
+def runtime_is_stale() -> bool:
+    """Return True if js_actions_runtime.py changed after import."""
+    try:
+        return os.path.getmtime(__file__) > _MODULE_LOADED_AT
+    except OSError:
+        return False
+
+
+def get_action_runtime_script() -> str:
+    """Return JS_ACTION_RUNTIME_SCRIPT, warning once if the runtime file
+    was modified after this process imported it (stale embedded runtime)."""
+    global _STALE_WARNING_EMITTED
+    if runtime_is_stale() and not _STALE_WARNING_EMITTED:
+        _STALE_WARNING_EMITTED = True
+        warnings.warn(
+            "nextpy.psx.runtime.js_actions_runtime was modified after the "
+            "server started. The embedded JS runtime is stale — restart the "
+            "dev server to pick up changes (otherwise the browser will run "
+            "the old runtime and report 'Unknown function' errors).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return JS_ACTION_RUNTIME_SCRIPT

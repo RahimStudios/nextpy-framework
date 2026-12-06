@@ -6,6 +6,7 @@ Handles routing, SSR, API routes, and static file serving using PSX for everythi
 import os
 import re
 import sys
+import json
 import asyncio
 import hashlib
 import threading
@@ -49,6 +50,7 @@ from nextpy.jsx_preprocessor import JSXSyntaxError
 from nextpy.websocket import manager, handle_websocket
 from nextpy.api import api
 from nextpy.server_actions import ServerAction
+from nextpy.utils.errors import format_error, set_debug_mode
 
 
 _api_app: Optional[FastAPI] = None
@@ -147,6 +149,14 @@ class NextPyApp:
         
         # Scan pages for routes
         self.router.scan_pages()
+
+        # Startup diagnostics: on serverless platforms a wrong cwd or a
+        # missing pages/ bundle silently yields zero routes (every page 404s).
+        _routes = getattr(self.router, "routes", None) or getattr(self.router, "_routes", None) or []
+        print(
+            f"[NextPy] pages_dir={self.pages_dir.resolve()} "
+            f"exists={self.pages_dir.exists()} routes={len(_routes)}"
+        )
         
         # Check if we should enable demo mode
         if isinstance(self.router, Router) and demo_router.should_serve_demo():
@@ -294,6 +304,19 @@ class NextPyApp:
         # Add security headers middleware
         @self.app.middleware("http")
         async def add_security_headers(request: Request, call_next):
+            # CSRF: reject unsafe form posts that carry a session cookie but
+            # no valid token. JSON/API requests are exempt (preflight-protected).
+            if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+                try:
+                    from ..security import verify_csrf
+                    if not verify_csrf(request):
+                        return JSONResponse(
+                            {"detail": "CSRF token missing or invalid"},
+                            status_code=403,
+                        )
+                except Exception:
+                    pass
+
             response = await call_next(request)
 
             # Add Content Security Policy
@@ -348,6 +371,41 @@ class NextPyApp:
             except Exception:
                 # Non-fatal: continue if registration fails
                 pass
+
+            # Next.js semantics: files in public/ are served at the site root
+            # (public/images/logo.png -> /images/logo.png). Serverless platforms
+            # like Vercel serve public/ at the root themselves and exclude it
+            # from the function bundle, so the /static mount 404s there. This
+            # middleware serves root-relative public files locally too, so the
+            # same asset paths work in dev and in production.
+            _public_root = self.public_dir.resolve()
+            _reserved = ("static/", "uploads/", "_nextpy/", "api/", "__")
+
+            @self.app.middleware("http")
+            async def _serve_public_root(request, call_next):
+                if request.method in ("GET", "HEAD"):
+                    rel = request.url.path.lstrip("/")
+                    if rel and not rel.startswith(_reserved):
+                        candidate = (_public_root / rel).resolve()
+                        try:
+                            if candidate.is_file() and candidate.is_relative_to(_public_root):
+                                from starlette.responses import FileResponse
+                                return FileResponse(candidate)
+                        except (OSError, ValueError):
+                            pass
+                return await call_next(request)
+        # Serve user-uploaded files (nextpy.utils.file_upload writes here).
+        # Created eagerly so the mount never 500s on a fresh project.
+        try:
+            uploads_dir = Path("uploads")
+            uploads_dir.mkdir(parents=True, exist_ok=True)
+            self.app.mount(
+                "/uploads",
+                StaticFiles(directory=str(uploads_dir)),
+                name="uploads",
+            )
+        except Exception:
+            pass
         nextpy_static = self.out_dir / "_nextpy" / "static"
         if nextpy_static.exists():
             self.app.mount(
@@ -421,7 +479,15 @@ class NextPyApp:
                     "Connection": "keep-alive",
                 },
             )
-    
+
+        # CSRF token endpoint — returns the token bound to the session cookie
+        # so client helpers (callAction, uploadFile) can send it back.
+        @self.app.get("/__nextpy/csrf")
+        async def csrf_token_endpoint(request: Request):
+            from ..security import csrf_token_for
+            session_id = request.cookies.get("nextpy_session", "")
+            return JSONResponse({"token": csrf_token_for(session_id) if session_id else ""})
+
     def _load_project_api(self) -> None:
         """Load project API modules before mounting the native API router.
 
@@ -682,16 +748,36 @@ Allow: /
         
         async def execute_action(request: Request):
             try:
-                data = await request.json()
-                action_name = data.get("action")
-                params = data.get("params", {})
-                
+                content_type = request.headers.get("content-type", "")
+                files = None
+                if content_type.startswith("multipart/form-data"):
+                    # Multipart server-action call: fields `action` (name),
+                    # `params` (JSON string), plus any file fields which are
+                    # injected into the action's kwargs by name.
+                    form = await request.form()
+                    action_name = form.get("action")
+                    params_raw = form.get("params", "{}")
+                    try:
+                        params = json.loads(params_raw) if isinstance(params_raw, str) else (params_raw or {})
+                    except Exception:
+                        params = {}
+                    files = {}
+                    for key, value in form.multi_items():
+                        if hasattr(value, "filename") and hasattr(value, "read"):
+                            files[key] = value
+                else:
+                    data = await request.json()
+                    action_name = data.get("action")
+                    params = data.get("params", {})
+
                 if not action_name:
                     return JSONResponse({"error": "action name is required"}, status_code=400)
-                
+
                 # Create a response object so actions can set cookies/headers
                 action_response = FastAPIResponse()
-                result = await ServerAction.execute(action_name, request, response=action_response, params=params)
+                result = await ServerAction.execute(
+                    action_name, request, response=action_response, params=params, files=files
+                )
                 
                 # Build the JSON response with cookies from action_response
                 json_response = JSONResponse(result)
@@ -781,7 +867,6 @@ Allow: /
         for route in self.router.get_all_routes():
             if route.is_api:
                 # API routes - FIXED: use default argument to capture route correctly
-                from fastapi import Request
                 def create_api_handler(route_obj):
                     async def api_handler(request: Request):
                         # ``route_obj`` is captured in the closure.  Using it as
@@ -817,6 +902,16 @@ Allow: /
                     create_page_handler(route.path),
                     methods=["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]
                 )
+        
+        # Add catch-all route for 404 handling
+        async def catch_all_handler(request: Request):
+            return await self._render_404(request)
+        
+        self.app.add_route(
+            "/{path:path}",
+            catch_all_handler,
+            methods=["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]
+        )
         
     def _load_module_from_file(self, file_path: Path, module_name: Optional[str] = None) -> Any:
         """Enhanced module loader with complete PSX support"""
@@ -1525,6 +1620,57 @@ Allow: /
         
     async def _render_404(self, request: Request) -> HTMLResponse:
         """Render the 404 page"""
+        # Check if custom notfound page exists
+        if hasattr(self.router, 'not_found_route') and self.router.not_found_route:
+            try:
+                # Render the custom notfound page
+                route = self.router.not_found_route
+                context = {
+                    "params": {},
+                    "query": dict(request.query_params),
+                    "request": request,
+                }
+                
+                # Try to render the component
+                module = self._load_module_from_file(route.file_path)
+                if module:
+                    # Get the component function (Page, default, or Component)
+                    component = None
+                    if hasattr(module, 'default'):
+                        component = module.default
+                    elif hasattr(module, 'Page'):
+                        component = module.Page
+                    elif hasattr(module, 'Component'):
+                        component = module.Component
+                    
+                    if component:
+                        # Pass context as a single props argument
+                        jsx_element = component(context)
+                        
+                        # Convert to HTML
+                        try:
+                            from nextpy.psx import render_psx_component
+                            html = render_psx_component(jsx_element, context)
+                            return HTMLResponse(content=html, status_code=404)
+                        except ImportError:
+                            try:
+                                from nextpy.jsx import render_jsx
+                                html = render_jsx(jsx_element)
+                                return HTMLResponse(content=html, status_code=404)
+                            except ImportError:
+                                pass
+                
+                # Fallback to template rendering
+                html = await self.template_renderer.render_async(
+                    "notfound.html",
+                    context={"request": request},
+                )
+                return HTMLResponse(content=html, status_code=404)
+            except Exception as e:
+                # If custom notfound fails, fall back to default
+                pass
+        
+        # Default 404 page
         try:
             html = await self.template_renderer.render_async(
                 "_404.html",
@@ -1553,21 +1699,48 @@ Allow: /
                 status_code=500,
                 headers={"Cache-Control": "no-store"},
             )
+        
+        # Use enhanced error formatting
+        formatted_error = format_error(error)
+        
         try:
-            # Handle specific error types
-            if isinstance(error, JSXSyntaxError):
-                return await self._render_jsx_error_page(request, error)
-            elif isinstance(error, ImportError):
-                return await self._render_import_error_page(request, error)
-            elif isinstance(error, (ValueError, TypeError)):
-                return await self._render_value_error_page(request, error)
-            elif isinstance(error, (AttributeError, KeyError)):
-                return await self._render_attribute_error_page(request, error)
-            elif isinstance(error, (FileNotFoundError, OSError)):
-                return await self._render_file_error_page(request, error)
-            elif isinstance(error, (ConnectionError, TimeoutError)):
-                return await self._render_network_error_page(request, error)
-            else:
+            # Determine error type and status code
+            error_type = self._get_error_type(error)
+            status_code = self._get_error_status_code(error)
+            template_name = self._get_error_template_name(error_type)
+            
+            # Prepare error context
+            error_context = {
+                "request": request,
+                "error": error,
+                "error_type": error_type,
+                "error_message": str(error),
+                "error_timestamp": self._get_error_timestamp(),
+                "error_path": request.url.path,
+                "debug": self.debug
+            }
+            
+            # Try to render the appropriate template
+            try:
+                html = await self.template_renderer.render_async(
+                    template_name,
+                    context=error_context,
+                )
+                return HTMLResponse(content=html, status_code=status_code)
+            except Exception as template_error:
+                # If template rendering fails, try fallback templates
+                fallback_templates = ["_error.html", "_500.html", "_404.html"]
+                for fallback_template in fallback_templates:
+                    try:
+                        html = await self.template_renderer.render_async(
+                            fallback_template,
+                            context=error_context,
+                        )
+                        return HTMLResponse(content=html, status_code=status_code)
+                    except Exception:
+                        continue
+                
+                # If all templates fail, use the generic error page
                 return await self._render_generic_error_page(request, error)
                 
         except Exception as fallback_error:
@@ -1577,6 +1750,60 @@ Allow: /
                 status_code=500
             )
     
+    def _get_error_type(self, error: Exception) -> str:
+        """Get error type string"""
+        if isinstance(error, JSXSyntaxError):
+            return "JSX Syntax Error"
+        elif isinstance(error, ImportError):
+            return "Import Error"
+        elif isinstance(error, (ValueError, TypeError)):
+            return "Value Error"
+        elif isinstance(error, (AttributeError, KeyError)):
+            return "Attribute Error"
+        elif isinstance(error, (FileNotFoundError, OSError)):
+            return "File Error"
+        elif isinstance(error, (ConnectionError, TimeoutError)):
+            return "Network Error"
+        else:
+            return type(error).__name__
+    
+    def _get_error_status_code(self, error: Exception) -> int:
+        """Get appropriate HTTP status code for error"""
+        if isinstance(error, JSXSyntaxError):
+            return 500
+        elif isinstance(error, ImportError):
+            return 500
+        elif isinstance(error, (ValueError, TypeError)):
+            return 400
+        elif isinstance(error, (AttributeError, KeyError)):
+            return 404
+        elif isinstance(error, (FileNotFoundError, OSError)):
+            return 404
+        elif isinstance(error, (ConnectionError, TimeoutError)):
+            return 503
+        else:
+            return 500
+    
+    def _get_error_template_name(self, error_type: str) -> str:
+        """Get template name for error type"""
+        template_mapping = {
+            "JSX Syntax Error": "_500.html",
+            "Import Error": "_500.html",
+            "Value Error": "_400.html",
+            "Attribute Error": "_404.html",
+            "File Error": "_404.html",
+            "Network Error": "_503.html",
+            "NotFoundError": "_404.html",
+            "UnauthorizedError": "_401.html",
+            "ForbiddenError": "_403.html",
+        }
+        return template_mapping.get(error_type, "_500.html")
+    
+    def _get_error_timestamp(self) -> str:
+        """Get current timestamp for error"""
+        from datetime import datetime
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    
     async def _render_jsx_error_page(self, request: Request, error: JSXSyntaxError) -> HTMLResponse:
         """Render JSX syntax error page"""
         error_details = {
@@ -1584,7 +1811,8 @@ Allow: /
             "file_path": error.file_path,
             "line_number": error.line_number,
             "column": error.column,
-            "error_type": "JSX Syntax Error"
+            "error_type": "JSX Syntax Error",
+            "suggestion": getattr(error, 'suggestion', None)
         }
         
         try:
@@ -1713,10 +1941,15 @@ Allow: /
     
     async def _render_generic_error_page(self, request: Request, error: Exception) -> HTMLResponse:
         """Render generic error page"""
+        # Use enhanced error formatting
+        formatted_error = format_error(error)
+        
         error_details = {
             "message": str(error),
             "error_type": type(error).__name__,
-            "error_class": error.__class__.__name__
+            "error_class": error.__class__.__name__,
+            "formatted_error": formatted_error,
+            "suggestion": self._get_error_suggestion(error)
         }
         
         if self.debug:
@@ -1736,6 +1969,28 @@ Allow: /
             html = self._get_generic_error_html(error_details)
             
         return HTMLResponse(content=html, status_code=500)
+    
+    def _get_error_suggestion(self, error: Exception) -> str:
+        """Get helpful suggestions for common errors"""
+        error_type = type(error).__name__
+        message = str(error).lower()
+        
+        if "syntax" in message or "invalid" in message:
+            return "Check for syntax errors in your code"
+        elif "import" in message or "module" in message:
+            return "Check that all imports are correct and modules exist"
+        elif "name" in message and "defined" in message:
+            return "Check that variables and functions are defined before use"
+        elif "type" in message or "argument" in message:
+            return "Check that function arguments have the correct types"
+        elif "file" in message or "path" in message:
+            return "Check that file paths are correct and files exist"
+        elif "database" in message or "connection" in message:
+            return "Check database connection and configuration"
+        elif "network" in message or "timeout" in message:
+            return "Check network connectivity and server status"
+        
+        return "Check the error message for more details"
     
     def _get_jsx_error_html(self, error_details: dict) -> str:
         """Generate JSX error HTML fallback"""
@@ -1771,6 +2026,8 @@ Allow: /
                     {f'<div class="error-details"><strong>File:</strong> {error_details.get("file_path", "Unknown")}</div>' if error_details.get('file_path') else ''}
                     {f'<div class="error-details"><strong>Line:</strong> {error_details.get("line_number", "Unknown")}</div>' if error_details.get('line_number') else ''}
                     {f'<div class="error-details"><strong>Column:</strong> {error_details.get("column", "Unknown")}</div>' if error_details.get('column') else ''}
+                    
+                    {f'<div class="error-suggestions"><strong>💡 Suggestion:</strong> {error_details.get("suggestion")}</div>' if error_details.get('suggestion') else ''}
                     
                     <div class="error-suggestions">
                         <strong>Common JSX Issues:</strong>
@@ -1967,6 +2224,9 @@ Allow: /
     
     def _get_generic_error_html(self, error_details: dict) -> str:
         """Generate generic error HTML fallback"""
+        formatted_error = error_details.get('formatted_error', '')
+        suggestion = error_details.get('suggestion', '')
+        
         return f"""
         <!DOCTYPE html>
         <html lang="en">
@@ -1981,6 +2241,7 @@ Allow: /
                 .error-header {{ background: #dc2626; color: white; padding: 1rem; border-radius: 8px 8px 0 0; }}
                 .error-content {{ background: white; padding: 2rem; border-radius: 0 0 8px 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }}
                 .error-message {{ color: #dc2626; font-family: monospace; background: #fef2f2; padding: 1rem; border-radius: 4px; margin: 1rem 0; }}
+                .error-suggestions {{ background: #ecfdf5; padding: 1rem; border-radius: 4px; margin: 1rem 0; }}
             </style>
         </head>
         <body>
@@ -1991,6 +2252,8 @@ Allow: /
                 <div class="error-content">
                     <div class="error-title">{error_details.get('error_type', 'Server Error')}</div>
                     <div class="error-message">{error_details.get('message', 'An unexpected error occurred')}</div>
+                    
+                    {f'<div class="error-suggestions"><strong>💡 Suggestion:</strong> {suggestion}</div>' if suggestion else ''}
                     {f'<pre>{error_details.get("traceback", "")}</pre>' if self.debug and error_details.get('traceback') else ''}
                 </div>
             </div>
